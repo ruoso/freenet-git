@@ -14,7 +14,9 @@ cd "$(dirname "$0")/.."
 freenet="${FREENET:-freenet}"
 cas="${FREENET_CAS:-freenet-cas}"
 port="${E2E_PORT:-17609}"
-cargo build -q --locked -j "${JOBS:-$(nproc)}" -p freenet-git --bins --example copy-repo-state
+# CARGO_FLAGS can point the freenet-cas crates at a local checkout.
+# shellcheck disable=SC2086
+cargo build -q ${CARGO_FLAGS---locked} -j "${JOBS:-$(nproc)}" -p freenet-git --bins --example copy-repo-state
 target="$(cargo metadata --format-version 1 --no-deps | sed 's/.*"target_directory":"\([^"]*\)".*/\1/')"
 export PATH="$target/debug:$PATH"
 
@@ -106,6 +108,9 @@ FREENET_GIT_STORAGE_WAIT_SECS=3 git -C "$work/src" push freenet main 2>&1 |
 expect_failure freenet-git storage status "$repo"
 
 echo "== a push interrupted while waiting for the provider has still happened"
+"$cas" provider set-account "$work/provider" "$account" --max-bytes 10000000
+wait_until "the account is registered" freenet-git storage pin "$repo"
+kill -STOP "$provider_pid"
 echo three >"$work/src/interrupted"
 git -C "$work/src" add . && git -C "$work/src" commit -q -m interrupted
 setsid git -C "$work/src" push freenet main >"$work/interrupted.log" 2>&1 &
@@ -114,10 +119,10 @@ wait_until "the push reaches the provider" grep -q "to keep" "$work/interrupted.
 sleep 1
 kill -TERM -- "-$push_pid"
 wait "$push_pid" 2>/dev/null || true
+kill -CONT "$provider_pid"
 [[ "$(git -C "$work/src" rev-parse main)" == "$(git -C "$work/src" rev-parse freenet/main)" ]]
 
 echo "== pin what exists, then push a chunked bundle"
-"$cas" provider set-account "$work/provider" "$account" --max-bytes 10000000
 freenet-git storage pin "$repo"
 head -c 200000 /dev/urandom >"$work/src/large"
 git -C "$work/src" add . && git -C "$work/src" commit -q -m three

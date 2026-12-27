@@ -83,8 +83,8 @@ freenet-git-identity = { path = "crates/identity", version = "0.1.21" }
 # freenet-stdlib, so they are unaffected by the duplicate-symbol problem above.
 # Git dependencies until they are on crates.io, which must happen before
 # freenet-git itself can be published with them.
-freenet-cas-client = { git = "https://github.com/ruoso/freenet-cas", rev = "07221902903fc861f6395cd0fc2c81f872a5b226" }
-freenet-cas-types = { git = "https://github.com/ruoso/freenet-cas", rev = "07221902903fc861f6395cd0fc2c81f872a5b226" }
+freenet-cas-client = { git = "https://github.com/ruoso/freenet-cas", rev = "d17a94a3faf65bd234a91ce02be0349df54b16e2" }
+freenet-cas-types = { git = "https://github.com/ruoso/freenet-cas", rev = "d17a94a3faf65bd234a91ce02be0349df54b16e2" }
 
 # Test utilities
 hex = "0.4"

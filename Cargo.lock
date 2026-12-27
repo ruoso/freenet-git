@@ -653,7 +653,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "freenet-cas-client"
 version = "0.1.0"
-source = "git+https://github.com/ruoso/freenet-cas?rev=07221902903fc861f6395cd0fc2c81f872a5b226#07221902903fc861f6395cd0fc2c81f872a5b226"
+source = "git+https://github.com/ruoso/freenet-cas?rev=d17a94a3faf65bd234a91ce02be0349df54b16e2#d17a94a3faf65bd234a91ce02be0349df54b16e2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -663,15 +663,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "freenet-cas-signed-record"
+version = "0.1.0"
+source = "git+https://github.com/ruoso/freenet-cas?rev=d17a94a3faf65bd234a91ce02be0349df54b16e2#d17a94a3faf65bd234a91ce02be0349df54b16e2"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "thiserror",
+]
+
+[[package]]
 name = "freenet-cas-types"
 version = "0.1.0"
-source = "git+https://github.com/ruoso/freenet-cas?rev=07221902903fc861f6395cd0fc2c81f872a5b226#07221902903fc861f6395cd0fc2c81f872a5b226"
+source = "git+https://github.com/ruoso/freenet-cas?rev=d17a94a3faf65bd234a91ce02be0349df54b16e2#d17a94a3faf65bd234a91ce02be0349df54b16e2"
 dependencies = [
  "bincode",
  "blake3",
  "bs58",
  "ciborium",
  "ed25519-dalek",
+ "freenet-cas-signed-record",
  "hex",
  "serde",
  "serde_bytes",
