@@ -36,6 +36,8 @@ path = "src/lib.rs"
 freenet-git-encoding = { workspace = true }
 freenet-git-types = { workspace = true, features = ["signing"] }
 freenet-git-identity = { workspace = true }
+freenet-cas-client = { workspace = true }
+freenet-cas-types = { workspace = true }
 freenet-stdlib = { workspace = true, features = ["net"] }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }

@@ -837,9 +837,22 @@ pub async fn get_state(
     subscribe: bool,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    get_state_and_code(web_api, id, false, subscribe, timeout).await
+}
+
+/// [`get_state`], optionally also bringing the contract's code to the local
+/// node. The node needs the code to apply an update to a contract it has not
+/// seen before.
+pub(crate) async fn get_state_and_code(
+    web_api: &mut WebApi,
+    id: ContractInstanceId,
+    return_contract_code: bool,
+    subscribe: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let req = ContractRequest::Get {
         key: id,
-        return_contract_code: false,
+        return_contract_code,
         subscribe,
         blocking_subscribe: false,
     };
@@ -956,8 +969,20 @@ pub async fn update_state(
     delta_bytes: Vec<u8>,
     timeout: Duration,
 ) -> Result<()> {
-    use freenet_stdlib::prelude::{StateDelta, UpdateData};
     let key = update_contract_key(id, wasm_bytes);
+    update_contract(web_api, key, delta_bytes, timeout).await
+}
+
+/// [`update_state`] for a caller that has the contract's code hash but not its
+/// WASM.
+pub(crate) async fn update_contract(
+    web_api: &mut WebApi,
+    key: ContractKey,
+    delta_bytes: Vec<u8>,
+    timeout: Duration,
+) -> Result<()> {
+    use freenet_stdlib::prelude::{StateDelta, UpdateData};
+    let id = *key.id();
     let req = ContractRequest::Update {
         key,
         data: UpdateData::Delta(StateDelta::from(delta_bytes)),
@@ -1192,6 +1217,19 @@ where
         cache.write_async(&pack_hash, &bytes).await;
     }
     Ok(bytes)
+}
+
+/// True when a GET failed because the content could not be obtained: the node
+/// reported it missing, answered with an error (`exhausted all peers`), or did
+/// not answer in time. False for content that arrived but was wrong, and for a
+/// connection that could not be used.
+pub fn is_unavailable(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.starts_with("recv: ")
+            || msg.contains(GET_TIMEOUT_PREFIX)
+            || msg.contains(GET_NOT_FOUND_SUFFIX)
+    })
 }
 
 /// Default total attempts (first try included) for one clone/fetch GET

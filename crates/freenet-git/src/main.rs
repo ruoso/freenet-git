@@ -22,6 +22,7 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use freenet_git_cli::ids::repo_contract_id_from_prefix;
 use freenet_git_cli::state_init::initial_repo_state;
+use freenet_git_cli::storage::Storage;
 use freenet_git_cli::url;
 use freenet_git_cli::wsclient::{self, DEFAULT_WS_URL};
 use freenet_git_identity::{
@@ -29,6 +30,8 @@ use freenet_git_identity::{
 };
 use freenet_git_types::{limits, pubkey_prefix, RepoParams};
 use rand::rngs::OsRng;
+
+mod storage_cmd;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -228,6 +231,10 @@ enum Cmd {
         #[arg(long, value_name = "GIT_DIR")]
         from: Option<std::path::PathBuf>,
     },
+    /// Manage the storage providers that keep a repo's data when the network
+    /// drops it.
+    #[command(subcommand)]
+    Storage(storage_cmd::StorageCmd),
 }
 
 fn main() -> ExitCode {
@@ -294,6 +301,7 @@ fn run(cli: Cli) -> Result<()> {
             parallel_bundles,
             from.as_deref(),
         ),
+        Cmd::Storage(cmd) => storage_cmd::run(cmd, &bundle_path),
     }
 }
 
@@ -766,6 +774,7 @@ fn rescue(
         // closure, not surfaced through JoinError), so the failure
         // line uses a generic placeholder — but the user still gets
         // a count and the panic message via RUST_BACKTRACE.
+        let storage = Arc::new(Storage::of_repo(&state, &pack_wasm, &ws, timeout));
         let pack_wasm = Arc::new(pack_wasm);
         let ws = Arc::new(ws);
         let mut iter = rescue_set.into_iter();
@@ -782,10 +791,28 @@ fn rescue(
                 let id_owned = *id;
                 let bundle = record.bundle.clone();
                 let local_pack_map = local_pack_map.clone();
+                let storage = storage.clone();
                 in_flight.push(tokio::spawn(async move {
                     let label = format!("bundle {}", hex::encode(id_owned));
-                    rescue_one_bundle(&ws, &pack_wasm, bundle, timeout, label, local_pack_map)
-                        .await
+                    let rescue = || {
+                        rescue_one_bundle(
+                            &ws,
+                            &pack_wasm,
+                            bundle.clone(),
+                            timeout,
+                            label.clone(),
+                            local_pack_map.clone(),
+                        )
+                    };
+                    let mut outcome = rescue().await;
+                    if let (Some(storage), true) = (&*storage, outcome.is_unavailable()) {
+                        if let Some(mut restore) = storage.restore(&bundle).await {
+                            while outcome.is_unavailable() && restore.wait().await {
+                                outcome = rescue().await;
+                            }
+                        }
+                    }
+                    outcome
                 }));
             }
             let Some(join_result) = in_flight.next().await else {
@@ -1008,6 +1035,13 @@ enum BundleOutcome {
         kind: &'static str,
         error: anyhow::Error,
     },
+}
+
+impl BundleOutcome {
+    /// The bundle could not be read, neither from the network nor locally.
+    fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Err { error, .. } if wsclient::is_unavailable(error))
+    }
 }
 
 /// Drive a single bundle's GET-then-PUT cycle. Opens a fresh

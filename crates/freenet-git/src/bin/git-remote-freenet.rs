@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use freenet_git_cli::ids::pack_contract_id;
+use freenet_git_cli::storage::Storage;
 use freenet_git_cli::url;
 use freenet_git_cli::wsclient::{self, DEFAULT_WS_URL};
 use freenet_git_identity::{self as identity, default_bundle_path, DecryptedBundle};
@@ -505,6 +506,7 @@ fn handle_fetch<W: Write>(env: &HelperEnv, wants: &[(String, String)], out: &mut
         let mut downloaded: std::collections::HashSet<freenet_git_types::ObjectBundleId> =
             std::collections::HashSet::new();
         let mut step = 1usize;
+        let storage = Storage::of_repo(&state, &pack_wasm, &env.ws_url, ws_timeout());
 
         for id in &legacy_ids {
             let record = state
@@ -512,8 +514,15 @@ fn handle_fetch<W: Write>(env: &HelperEnv, wants: &[(String, String)], out: &mut
                 .get(id)
                 .expect("id came from object_index keys");
             let label = format!("legacy bundle {step}/{}", legacy_ids.len());
-            let pack_bytes =
-                download_bundle(&mut api, &pack_wasm, &env.ws_url, &record.bundle, &label).await?;
+            let pack_bytes = download_or_restore_bundle(
+                &mut api,
+                &pack_wasm,
+                &env.ws_url,
+                &record.bundle,
+                &label,
+                storage.as_ref(),
+            )
+            .await?;
             install_pack(&env.git_dir, &pack_bytes)?;
             downloaded.insert(*id);
             step += 1;
@@ -548,6 +557,7 @@ fn handle_fetch<W: Write>(env: &HelperEnv, wants: &[(String, String)], out: &mut
             pack_wasm: &pack_wasm,
             env,
             state: &state,
+            storage: storage.as_ref(),
         };
         let all_ids: Vec<_> = state.object_index.keys().copied().collect();
         converge_fetch(
@@ -590,6 +600,7 @@ struct GatewayInstaller<'a> {
     pack_wasm: &'a [u8],
     env: &'a HelperEnv,
     state: &'a RepoState,
+    storage: Option<&'a Storage>,
 }
 
 impl BundleInstaller for GatewayInstaller<'_> {
@@ -599,12 +610,13 @@ impl BundleInstaller for GatewayInstaller<'_> {
             .object_index
             .get(id)
             .expect("id came from object_index");
-        let pack_bytes = download_bundle(
+        let pack_bytes = download_or_restore_bundle(
             self.api,
             self.pack_wasm,
             &self.env.ws_url,
             &record.bundle,
             label,
+            self.storage,
         )
         .await?;
         install_pack(&self.env.git_dir, &pack_bytes)
@@ -785,6 +797,37 @@ fn collect_bundle_tip_extensions(
         out.insert(bundle_id, tip);
     }
     out
+}
+
+/// [`download_bundle`], asking the repo's storage providers to put the bundle
+/// back into the network if it is missing there.
+async fn download_or_restore_bundle(
+    api: &mut freenet_stdlib::client_api::WebApi,
+    pack_wasm: &[u8],
+    ws_url: &str,
+    bundle: &ObjectBundle,
+    label: &str,
+    storage: Option<&Storage>,
+) -> Result<Vec<u8>> {
+    let missing = match download_bundle(api, pack_wasm, ws_url, bundle, label).await {
+        Ok(bytes) => return Ok(bytes),
+        Err(e) => e,
+    };
+    let Some(storage) = storage.filter(|_| wsclient::is_unavailable(&missing)) else {
+        return Err(missing);
+    };
+    let Some(mut restore) = storage.restore(bundle).await else {
+        return Err(missing);
+    };
+    while restore.wait().await {
+        // Chunks that did arrive are in the pack cache, so each attempt
+        // continues where the last one stopped.
+        match download_bundle(api, pack_wasm, ws_url, bundle, label).await {
+            Err(e) if wsclient::is_unavailable(&e) => {}
+            result => return result,
+        }
+    }
+    Err(missing.context("no storage provider restored the bundle"))
 }
 
 /// Download a single `ObjectBundle` from Freenet via the existing
@@ -1107,6 +1150,7 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
         let mut delta = RepoState::default();
         let mut ok_lines: Vec<String> = Vec::new();
         let mut error_lines: Vec<String> = Vec::new();
+        let mut new_bundles: Vec<ObjectBundle> = Vec::new();
 
         for spec in pushes {
             // git sends `<src>:<dst>`; src may have a leading '+' for force.
@@ -1197,6 +1241,7 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
                 published.bundle
             };
 
+            new_bundles.push(bundle_obj.clone());
             let bundle_id = bundle_obj.id();
             let record = sign_bundle_record(&params, &signing, bundle_obj, 0);
             delta.object_index.insert(bundle_id, record);
@@ -1326,7 +1371,6 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
         // committing it to the network.
         let merged = ts_update_state(&params, &state, &delta)
             .map_err(|e| anyhow!("local update_state rejected our delta: {e}"))?;
-        let _ = merged;
 
         // UPDATE the repo contract with the signed delta.
         //
@@ -1345,6 +1389,18 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
             ws_timeout(),
         )
         .await?;
+
+        // The push has succeeded at this point, so a provider that is offline
+        // or refuses is a warning. The network still has the new bundles.
+        if let Some(storage) = Storage::of_repo(&merged, &pack_wasm, &env.ws_url, ws_timeout()) {
+            if !new_bundles.is_empty() && !storage.pin(&signing, &new_bundles).await {
+                eprintln!(
+                    "warning: the push succeeded, but not every storage provider confirmed \
+                     that it holds the new data. Run `freenet-git storage pin {}` to try again.",
+                    url::format(&env.prefix)
+                );
+            }
+        }
         eprintln!("==> done");
 
         Ok::<_, anyhow::Error>((ok_lines, error_lines))

@@ -346,6 +346,52 @@ mirrors and chunked bundles still use the fetch-only path, because
 their reconstruction shape is not recoverable from the contract
 metadata today.
 
+## Storage providers
+
+**Experimental.** Rescue works only while someone still has the
+bytes. A storage provider keeps its own copy of a repo's packs
+outside the network and puts them back when asked, so a repo can go
+cold and still be cloned. The protocol is proposed in
+[freenet-core#6957](https://github.com/freenet/freenet-core/issues/6957);
+[freenet-cas](https://github.com/ruoso/freenet-cas) is a provider that
+keeps packs on disk.
+
+As the repo's owner, with a reference from the provider:
+
+```sh
+freenet-git storage add freenet:<prefix>/<label> freenet-cas:<reference>
+# prints the repo's account key: the provider must register it
+freenet-git storage pin freenet:<prefix>/<label>      # store what is already published
+```
+
+From then on:
+
+- **`git push`** asks every provider to keep each new bundle and waits
+  for its answer. A provider that is offline or refuses causes a
+  warning, not a failed push.
+- **`git clone`, `git fetch` and `freenet-git rescue`** ask a provider
+  that holds a missing bundle to restore it, and carry on when it
+  arrives. Readers need no setup.
+
+Providers promise to keep data only until a date. Renew before then by
+running `storage pin` on a schedule:
+
+```sh
+freenet-git storage status freenet:<prefix>/<label>   # fails unless everything is held
+freenet-git storage pin freenet:<prefix>/<label>      # renew
+freenet-git storage remove freenet:<prefix>/<label> freenet-cas:<reference>
+```
+
+`FREENET_GIT_STORAGE_WAIT_SECS` sets how long to wait for a provider
+per bundle (default 300, plus 10 per chunk).
+
+The account is the repo's own key, so nothing links your repos to each
+other. The provider list is an owner-signed `storage-policy` extension
+in the repo state. The repo state itself is not stored by providers:
+if the network loses that, republish it with any node that has it.
+
+`scripts/e2e-storage.sh` tests all of this on throwaway local nodes.
+
 ## Troubleshooting
 
 ### `UPDATE failed: missing contract` when pushing
@@ -403,8 +449,8 @@ rest.
 The contract is published but its pack bytes have fallen out of the
 network's caches. Ask whoever publishes it to run `freenet-git rescue`
 (see "Keeping a published repo alive"). Repos with no one running
-rescue will eventually become unclonable; that is the current
-durability model, not a bug.
+rescue and no [storage provider](#storage-providers) will eventually
+become unclonable; that is the current durability model, not a bug.
 
 ## How URLs work
 
