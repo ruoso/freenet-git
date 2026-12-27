@@ -10,20 +10,20 @@
 //! readers can tell from the repo state whose receipts to look for, and nothing
 //! links the repos of one user.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use freenet_cas_client::{describe, unix_now, Address, Node, Provider, Restore, BLOB_BLAKE3_CODE};
 use freenet_cas_types::{
-    account_id, from_canonical, to_canonical, Bytes32, ContentId, ProviderRef, Root, Shape,
+    account_id, from_canonical, to_canonical, Bytes32, ContentId, ProviderRef, Receipt, Root, Shape,
 };
 use freenet_git_types::signing::sign_extension;
 use freenet_git_types::{ExtensionEntry, ObjectBundle, PublicKey, RepoParams, RepoState};
 use freenet_stdlib::client_api::WebApi;
 use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
 use crate::wsclient;
 
@@ -34,8 +34,14 @@ pub const STORAGE_POLICY_EXTENSION_KEY: &str = "storage-policy";
 /// bundle.
 pub const STORAGE_WAIT_ENV: &str = "FREENET_GIT_STORAGE_WAIT_SECS";
 const DEFAULT_WAIT: Duration = Duration::from_secs(300);
+/// A push does not wait for a provider to finish copying a large pack, only long
+/// enough to learn that it is there.
+const PUSH_WAIT: Duration = Duration::from_secs(60);
 /// Added per chunk, since a provider restores or stores them one by one.
 const WAIT_PER_CHUNK: Duration = Duration::from_secs(10);
+
+/// Providers one repo can have. Each that is offline costs readers a timeout.
+pub const MAX_PROVIDERS: usize = 8;
 
 const POLICY_VERSION: u8 = 1;
 
@@ -57,6 +63,10 @@ pub fn read_policy(state: &RepoState) -> Result<Vec<ProviderRef>> {
         policy.version == POLICY_VERSION,
         "storage policy has version {}, this freenet-git knows version {POLICY_VERSION}",
         policy.version
+    );
+    anyhow::ensure!(
+        policy.providers.len() <= MAX_PROVIDERS,
+        "storage policy names more than {MAX_PROVIDERS} providers"
     );
     let parse = |p: &String| p.parse().with_context(|| format!("storage policy: {p}"));
     policy.providers.iter().map(parse).collect()
@@ -96,8 +106,8 @@ fn root(bundle: &ObjectBundle) -> Root {
     }
 }
 
-fn wait_for(bundle: &ObjectBundle) -> Duration {
-    let base = match std::env::var(STORAGE_WAIT_ENV) {
+fn configured_wait(default: Duration) -> Duration {
+    match std::env::var(STORAGE_WAIT_ENV) {
         Ok(s) => s
             .trim()
             .parse()
@@ -106,10 +116,15 @@ fn wait_for(bundle: &ObjectBundle) -> Duration {
                 eprintln!(
                     "warning: {STORAGE_WAIT_ENV}={s:?} is not a number of seconds; ignoring it"
                 );
-                DEFAULT_WAIT
+                default
             }),
-        Err(_) => DEFAULT_WAIT,
-    };
+        Err(_) => default,
+    }
+}
+
+/// Time for a provider to deal with a whole bundle.
+fn full_wait(bundle: &ObjectBundle) -> Duration {
+    let base = configured_wait(DEFAULT_WAIT);
     match bundle {
         ObjectBundle::SinglePack { .. } => base,
         ObjectBundle::ChunkedPack { chunk_count, .. } => base + WAIT_PER_CHUNK * *chunk_count,
@@ -146,9 +161,14 @@ impl Node for CasNode {
     }
 }
 
+/// A provider and the receipts it has given this repo, or why they could not be
+/// read. Looked up once per run, so that restoring many bundles does not wait
+/// for the same offline provider each time.
+type Lookup = Result<(Provider, Vec<Receipt>), String>;
+
 /// A repo's storage providers.
 pub struct Storage {
-    providers: Vec<ProviderRef>,
+    providers: Vec<(ProviderRef, OnceCell<Lookup>)>,
     account_id: Bytes32,
     ws_url: String,
     timeout: Duration,
@@ -179,8 +199,9 @@ impl Storage {
             );
             return None;
         }
+        let providers = providers.into_iter().map(|p| (p, OnceCell::new()));
         Some(Self {
-            providers,
+            providers: providers.collect(),
             account_id: account_id(&Bytes32::new(state.owner)),
             ws_url: ws_url.to_owned(),
             timeout,
@@ -190,10 +211,32 @@ impl Storage {
     /// Pin bundles with every provider, or renew them, reporting progress on
     /// stderr. Returns whether every provider now holds every bundle.
     pub async fn pin(&self, repo_key: &SigningKey, bundles: &[ObjectBundle]) -> bool {
+        self.pin_all(repo_key, bundles, self.timeout, full_wait)
+            .await
+    }
+
+    /// [`Self::pin`] for use at the end of a push: gives up sooner on a provider
+    /// that does not answer.
+    pub async fn pin_pushed(&self, repo_key: &SigningKey, bundles: &[ObjectBundle]) -> bool {
+        let wait = configured_wait(PUSH_WAIT);
+        self.pin_all(repo_key, bundles, self.timeout.min(wait), |_| wait)
+            .await
+    }
+
+    async fn pin_all(
+        &self,
+        repo_key: &SigningKey,
+        bundles: &[ObjectBundle],
+        timeout: Duration,
+        wait: impl Fn(&ObjectBundle) -> Duration,
+    ) -> bool {
         let mut all_held = true;
-        for provider in &self.providers {
+        for (provider, _) in &self.providers {
             eprintln!("==> asking {provider} to keep {} bundle(s)", bundles.len());
-            if let Err(e) = self.pin_with(provider, repo_key, bundles).await {
+            if let Err(e) = self
+                .pin_with(provider, repo_key, bundles, timeout, &wait)
+                .await
+            {
                 eprintln!("    {e:#}");
                 all_held = false;
             }
@@ -206,15 +249,17 @@ impl Storage {
         provider: &ProviderRef,
         repo_key: &SigningKey,
         bundles: &[ObjectBundle],
+        timeout: Duration,
+        wait: &impl Fn(&ObjectBundle) -> Duration,
     ) -> Result<()> {
-        let mut node = CasNode::connect(&self.ws_url, self.timeout).await?;
+        let mut node = CasNode::connect(&self.ws_url, timeout).await?;
         let provider = Provider::resolve(&mut node, provider).await?;
         let mut refused = 0;
         for (i, bundle) in bundles.iter().enumerate() {
             // An error here is a provider that does not answer. It would not
             // answer for the remaining bundles either, so give up on it.
             let receipt = provider
-                .pin(&mut node, repo_key, &root(bundle), wait_for(bundle))
+                .pin(&mut node, repo_key, &root(bundle), wait(bundle))
                 .await?;
             eprintln!(
                 "    bundle {}/{}: {}",
@@ -232,41 +277,23 @@ impl Storage {
 
     /// Start restoring a bundle that is missing from the network. `None` if no
     /// provider can help; the reasons are reported on stderr.
-    pub async fn restore(&self, bundle: &ObjectBundle) -> Option<BundleRestore> {
+    pub async fn restore<'a>(&'a self, bundle: &'a ObjectBundle) -> Option<BundleRestore<'a>> {
         eprintln!("==> bundle is missing from the network; looking for a storage provider");
-        let mut node = match CasNode::connect(&self.ws_url, self.timeout).await {
+        let node = match CasNode::connect(&self.ws_url, self.timeout).await {
             Ok(node) => node,
             Err(e) => {
                 eprintln!("    {e:#}");
                 return None;
             }
         };
-        let mut holders = VecDeque::new();
-        for provider in &self.providers {
-            match self.holder(&mut node, provider, bundle).await {
-                Ok(restore) => holders.push_back((*provider, restore)),
-                Err(e) => eprintln!("    {provider}: {e:#}"),
-            }
-        }
-        let (first, _) = holders.front()?;
-        eprintln!("    asking {first} to restore it");
-        Some(BundleRestore { node, holders })
-    }
-
-    async fn holder(
-        &self,
-        node: &mut CasNode,
-        provider: &ProviderRef,
-        bundle: &ObjectBundle,
-    ) -> Result<Restore> {
-        let provider = Provider::resolve(node, provider).await?;
-        let root = root(bundle).id;
-        let receipt = provider
-            .receipt(node, &self.account_id, &root)
-            .await?
-            .context("has no receipt for this bundle")?;
-        anyhow::ensure!(receipt.is_live(unix_now()), "{}", describe(&receipt));
-        Ok(provider.restore(root, wait_for(bundle)))
+        let mut restore = BundleRestore {
+            storage: self,
+            bundle,
+            node,
+            tried: 0,
+            current: None,
+        };
+        restore.next_holder().await.then_some(restore)
     }
 
     /// Report what every provider says about each bundle on stdout. Returns
@@ -274,7 +301,7 @@ impl Storage {
     pub async fn status(&self, bundles: &[ObjectBundle]) -> Result<bool> {
         let mut node = CasNode::connect(&self.ws_url, self.timeout).await?;
         let mut all_held = true;
-        for reference in &self.providers {
+        for (reference, _) in &self.providers {
             println!("{reference}");
             let receipts = async {
                 let provider = Provider::resolve(&mut node, reference).await?;
@@ -301,26 +328,67 @@ impl Storage {
 }
 
 /// A bundle being restored by the providers that hold it, one after another.
-pub struct BundleRestore {
+pub struct BundleRestore<'a> {
+    storage: &'a Storage,
+    bundle: &'a ObjectBundle,
     node: CasNode,
-    holders: VecDeque<(ProviderRef, Restore)>,
+    /// How many of the repo's providers have had their turn.
+    tried: usize,
+    current: Option<(ProviderRef, Restore)>,
 }
 
-impl BundleRestore {
+impl BundleRestore<'_> {
     /// Give the provider a moment before the next attempt to read the bundle.
     /// Returns false once every provider has had its time.
     pub async fn wait(&mut self) -> bool {
-        while let Some((provider, restore)) = self.holders.front_mut() {
+        while let Some((provider, restore)) = &mut self.current {
             match restore.wait(&mut self.node).await {
                 Ok(()) => return true,
                 Err(e) => eprintln!("    {provider}: {e:#}"),
             }
-            self.holders.pop_front();
-            if let Some((next, _)) = self.holders.front() {
-                eprintln!("    asking {next} to restore it");
+            self.next_holder().await;
+        }
+        false
+    }
+
+    /// Move on to the next provider that promises to hold the bundle.
+    async fn next_holder(&mut self) -> bool {
+        self.current = None;
+        while let Some((reference, lookup)) = self.storage.providers.get(self.tried) {
+            self.tried += 1;
+            let found = lookup
+                .get_or_init(|| look_up(&mut self.node, reference, &self.storage.account_id))
+                .await;
+            match holder(found, self.bundle) {
+                Ok(restore) => {
+                    eprintln!("    asking {reference} to restore it");
+                    self.current = Some((*reference, restore));
+                    return true;
+                }
+                Err(why) => eprintln!("    {reference}: {why}"),
             }
         }
         false
+    }
+}
+
+async fn look_up(node: &mut CasNode, reference: &ProviderRef, account_id: &Bytes32) -> Lookup {
+    let found = async {
+        let provider = Provider::resolve(node, reference).await?;
+        let receipts = provider.receipts(node, account_id).await?;
+        anyhow::Ok((provider, receipts))
+    };
+    found.await.map_err(|e| format!("{e:#}"))
+}
+
+/// Start restoring `bundle` from a provider, if it promises to hold it.
+fn holder(found: &Lookup, bundle: &ObjectBundle) -> Result<Restore, String> {
+    let (provider, receipts) = found.as_ref().map_err(Clone::clone)?;
+    let root = root(bundle).id;
+    match receipts.iter().find(|r| r.root == root) {
+        Some(r) if r.is_live(unix_now()) => Ok(provider.restore(root, full_wait(bundle))),
+        Some(r) => Err(describe(r)),
+        None => Err("has no receipt for this bundle".to_owned()),
     }
 }
 
@@ -328,6 +396,7 @@ impl BundleRestore {
 mod tests {
     use super::*;
     use freenet_git_types::{pubkey_prefix, validate_state};
+    use freenet_stdlib::client_api::{ClientError, ErrorKind};
 
     fn provider(n: u8) -> ProviderRef {
         ProviderRef {
@@ -364,6 +433,10 @@ mod tests {
             validate_state(&params, &state).unwrap();
             assert_eq!(read_policy(&state).unwrap(), providers);
         }
+        let too_many = vec![provider(1); MAX_PROVIDERS + 1];
+        let entry = sign_policy(&params, &key, &state, &too_many);
+        set_policy(&mut state, entry);
+        assert!(read_policy(&state).is_err());
     }
 
     #[test]
@@ -408,5 +481,7 @@ mod tests {
         assert!(unavailable("timed out waiting for GET response after 180s"));
         assert!(!unavailable("pack content hash mismatch: got a expected b"));
         assert!(!unavailable("send GET: channel closed"));
+        let closed = ClientError::from(ErrorKind::ChannelClosed);
+        assert!(!unavailable(&format!("recv: {closed}")));
     }
 }

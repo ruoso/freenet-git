@@ -1224,9 +1224,18 @@ where
 /// not answer in time. False for content that arrived but was wrong, and for a
 /// connection that could not be used.
 pub fn is_unavailable(err: &anyhow::Error) -> bool {
+    use freenet_stdlib::client_api::ErrorKind;
+    let connection_lost = [
+        ErrorKind::ChannelClosed,
+        ErrorKind::Disconnect,
+        ErrorKind::NodeUnavailable,
+        ErrorKind::TransportProtocolDisconnect,
+        ErrorKind::Shutdown,
+    ]
+    .map(|kind| kind.to_string());
     err.chain().any(|cause| {
         let msg = cause.to_string();
-        msg.starts_with("recv: ")
+        (msg.starts_with("recv: ") && !connection_lost.iter().any(|lost| msg.ends_with(lost)))
             || msg.contains(GET_TIMEOUT_PREFIX)
             || msg.contains(GET_NOT_FOUND_SUFFIX)
     })

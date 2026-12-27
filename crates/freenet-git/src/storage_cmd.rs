@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
 use ed25519_dalek::SigningKey;
 use freenet_cas_types::ProviderRef;
-use freenet_git_cli::storage::{self, Storage, STORAGE_POLICY_EXTENSION_KEY};
+use freenet_git_cli::storage::{self, Storage, MAX_PROVIDERS, STORAGE_POLICY_EXTENSION_KEY};
 use freenet_git_cli::wsclient::{self, DEFAULT_WS_URL};
 use freenet_git_cli::{ids, legacy, url, PACK_CONTRACT_WASM, REPO_CONTRACT_WASM};
 use freenet_git_types::{update_state, ObjectBundle, RepoParams, RepoState};
@@ -74,6 +74,9 @@ pub fn run(cmd: StorageCmd, identity: &Path) -> Result<()> {
                 if providers.contains(&provider) {
                     println!("{provider} is already a storage provider of this repo.");
                 } else {
+                    if providers.len() >= MAX_PROVIDERS {
+                        bail!("a repo can have at most {MAX_PROVIDERS} storage providers");
+                    }
                     providers.push(provider);
                     repo.set_providers(&key, &providers).await?;
                     println!("Added {provider}.");

@@ -1364,7 +1364,7 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
             && delta.refs.is_empty()
             && delta.extensions.is_empty()
         {
-            return Ok::<_, anyhow::Error>((ok_lines, error_lines));
+            return Ok::<_, anyhow::Error>((ok_lines, error_lines, None));
         }
 
         // Local sanity: validate the merged state would pass before
@@ -1390,23 +1390,16 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
         )
         .await?;
 
-        // The push has succeeded at this point, so a provider that is offline
-        // or refuses is a warning. The network still has the new bundles.
-        if let Some(storage) = Storage::of_repo(&merged, &pack_wasm, &env.ws_url, ws_timeout()) {
-            if !new_bundles.is_empty() && !storage.pin(&signing, &new_bundles).await {
-                eprintln!(
-                    "warning: the push succeeded, but not every storage provider confirmed \
-                     that it holds the new data. Run `freenet-git storage pin {}` to try again.",
-                    url::format(&env.prefix)
-                );
-            }
-        }
         eprintln!("==> done");
 
-        Ok::<_, anyhow::Error>((ok_lines, error_lines))
+        let storage = Storage::of_repo(&merged, &pack_wasm, &env.ws_url, ws_timeout());
+        let to_pin = storage
+            .filter(|_| !new_bundles.is_empty())
+            .map(|storage| (storage, signing, new_bundles));
+        Ok::<_, anyhow::Error>((ok_lines, error_lines, to_pin))
     })?;
 
-    let (ok_lines, error_lines) = result;
+    let (ok_lines, error_lines, to_pin) = result;
     for line in &ok_lines {
         writeln!(out, "{line}")?;
     }
@@ -1415,6 +1408,20 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
     }
     writeln!(out)?;
     out.flush()?;
+
+    // Git has the result now, so interrupting this does not undo the push. A
+    // provider that is offline or refuses is a warning: the network still has
+    // the new bundles.
+    if let Some((storage, signing, new_bundles)) = to_pin {
+        if !runtime.block_on(storage.pin_pushed(&signing, &new_bundles)) {
+            let repo = url::format(&env.prefix);
+            eprintln!(
+                "warning: the push succeeded, but not every storage provider has confirmed \
+                 that it holds the new data. Check with `freenet-git storage status {repo}`, \
+                 and try again with `freenet-git storage pin {repo}`."
+            );
+        }
+    }
 
     Ok(())
 }

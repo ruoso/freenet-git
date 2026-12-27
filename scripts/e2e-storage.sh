@@ -105,6 +105,17 @@ FREENET_GIT_STORAGE_WAIT_SECS=3 git -C "$work/src" push freenet main 2>&1 |
   tee "$work/push.log" | grep "warning: the push succeeded"
 expect_failure freenet-git storage status "$repo"
 
+echo "== a push interrupted while waiting for the provider has still happened"
+echo three >"$work/src/interrupted"
+git -C "$work/src" add . && git -C "$work/src" commit -q -m interrupted
+setsid git -C "$work/src" push freenet main >"$work/interrupted.log" 2>&1 &
+push_pid=$!
+wait_until "the push reaches the provider" grep -q "to keep" "$work/interrupted.log"
+sleep 1
+kill -TERM -- "-$push_pid"
+wait "$push_pid" 2>/dev/null || true
+[[ "$(git -C "$work/src" rev-parse main)" == "$(git -C "$work/src" rev-parse freenet/main)" ]]
+
 echo "== pin what exists, then push a chunked bundle"
 "$cas" provider set-account "$work/provider" "$account" --max-bytes 10000000
 freenet-git storage pin "$repo"
@@ -112,7 +123,7 @@ head -c 200000 /dev/urandom >"$work/src/large"
 git -C "$work/src" add . && git -C "$work/src" commit -q -m three
 git -C "$work/src" push freenet main
 freenet-git storage status "$repo" | tee "$work/status.out"
-[[ "$(grep -c 'blob:.*held until' "$work/status.out")" == 2 ]]
+[[ "$(grep -c 'blob:.*held until' "$work/status.out")" == 3 ]]
 [[ "$(grep -c 'manifest:.*held until' "$work/status.out")" == 1 ]]
 stop_provider
 

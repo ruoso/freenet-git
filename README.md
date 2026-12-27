@@ -366,9 +366,11 @@ freenet-git storage pin freenet:<prefix>/<label>      # store what is already pu
 
 From then on:
 
-- **`git push`** asks every provider to keep each new bundle and waits
-  for its answer. A provider that is offline or refuses causes a
-  warning, not a failed push.
+- **`git push`** asks every provider to keep each new bundle once the
+  push itself is complete. It waits up to 60 seconds per provider for
+  an answer about each bundle, and gives up on a provider that does not
+  answer. That causes a warning; the push has already succeeded, and
+  interrupting the wait does not undo it.
 - **`git clone`, `git fetch` and `freenet-git rescue`** ask a provider
   that holds a missing bundle to restore it, and carry on when it
   arrives. Readers need no setup.
@@ -383,7 +385,8 @@ freenet-git storage remove freenet:<prefix>/<label> freenet-cas:<reference>
 ```
 
 `FREENET_GIT_STORAGE_WAIT_SECS` sets how long to wait for a provider
-per bundle (default 300, plus 10 per chunk).
+per bundle. The default is 60 after a push, and otherwise 300 plus 10
+per chunk. A repo can have up to 8 providers.
 
 The account is the repo's own key, so nothing links your repos to each
 other. The provider list is an owner-signed `storage-policy` extension
